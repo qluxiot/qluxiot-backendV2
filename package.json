@@ -33,7 +33,7 @@
     "adm-zip": "^0.6.0",
     "aedes": "^1.2.0",
     "axios": "^1.17.0",
-    "baileys": "^7.0.0-rc13",
+    "baileys": "^7.0.0-rc14",
     "bcrypt": "^6.0.0",
     "better-sqlite3": "^12.10.0",
     "class-transformer": "^0.5.1",

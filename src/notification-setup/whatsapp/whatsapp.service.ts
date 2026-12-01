@@ -29,6 +29,9 @@ export class WhatsappService implements OnModuleDestroy {
   private cachedVersion: [number, number, number] | null = null;
 
   private sock: WASocket | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private readonly maxReconnectAttempts = 5;
   private qrGenerated = false;
   private lastQR: string | null = null;
   private lastQRDataUri: string | null = null;
@@ -60,10 +63,39 @@ export class WhatsappService implements OnModuleDestroy {
   }
 
   async onModuleDestroy() {
+    this.clearReconnectTimer();
     if (this.sock) {
       await this.sock.end(undefined);
       this.sock = null;
     }
+  }
+
+  private clearReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private async cleanupSocket(logoutFirst = false) {
+    if (!this.sock) return;
+    if (logoutFirst) {
+      try {
+        await this.sock.logout();
+        this.logger.log('🔓 Logged out from WhatsApp device.');
+      } catch (e) {
+        this.logger.warn(`Logout skipped/failed (socket may not be authenticated): ${e.message}`);
+      }
+    }
+    try {
+      this.sock.ev.removeAllListeners('connection.update');
+      this.sock.ev.removeAllListeners('creds.update');
+      this.sock.ev.removeAllListeners('messages.upsert');
+      await this.sock.end(undefined);
+    } catch (e) {
+      this.logger.error('Error ending socket:', e.message);
+    }
+    this.sock = null;
   }
 
   private async clearDbAuth() {
@@ -133,15 +165,23 @@ export class WhatsappService implements OnModuleDestroy {
 
     if (!this.cachedVersion) {
       try {
-        const latest = await this.baileys.fetchLatestBaileysVersion();
-        if (latest && latest.version) {
-          this.cachedVersion = latest.version;
-          this.logger.log(`Cached latest WhatsApp version: ${this.cachedVersion.join('.')}`);
+        const waVersion = await this.baileys.fetchLatestWaWebVersion();
+        if (waVersion?.version) {
+          this.cachedVersion = waVersion.version;
+          this.logger.log(`Cached latest WA Web version: ${this.cachedVersion.join('.')}`);
         }
       } catch (e) {
-        this.logger.warn(`Version fetch failed: ${e.message}`);
-        // Fallback to a recent known version if fetch fails
-        this.cachedVersion = [2, 3000, 1017539710];
+        this.logger.warn(`fetchLatestWaWebVersion failed: ${e.message}, trying fetchLatestBaileysVersion...`);
+        try {
+          const latest = await this.baileys.fetchLatestBaileysVersion();
+          if (latest?.version) {
+            this.cachedVersion = latest.version;
+            this.logger.log(`Cached latest Baileys version: ${this.cachedVersion.join('.')}`);
+          }
+        } catch (e2) {
+          this.logger.warn(`Version fetch failed: ${e2.message}`);
+          this.cachedVersion = [2, 3000, 1017539710];
+        }
       }
     }
     
@@ -180,36 +220,47 @@ export class WhatsappService implements OnModuleDestroy {
       if (connection === 'close') {
         const error = lastDisconnect?.error as any;
         const statusCode = error?.output?.statusCode;
-        const shouldReconnect = statusCode !== this.baileys.DisconnectReason.loggedOut;
+        const isLoggedOut = statusCode === this.baileys.DisconnectReason.loggedOut;
+        const shouldReconnect = !isLoggedOut && this.reconnectAttempts < this.maxReconnectAttempts;
 
         this.logger.log(`Connection closed. Status: ${statusCode}. Reconnecting: ${shouldReconnect}`);
-
-        if (this.sock) {
-          this.sock.ev.removeAllListeners('connection.update');
-          this.sock.ev.removeAllListeners('creds.update');
-          this.sock.ev.removeAllListeners('messages.upsert');
-          this.sock = null;
+        if (error) {
+          this.logger.warn(`Disconnect details: ${error?.message || error}`);
         }
 
+        await this.cleanupSocket(false);
         this.qrGenerated = false;
 
+        if (statusCode === 405) {
+          this.cachedVersion = null;
+        }
+
         if (shouldReconnect) {
-          this.logger.log('🔄 Reconnecting in 2 seconds...');
-          setTimeout(() => this.connectToWhatsApp(), 2000);
-        } else {
+          const delay = Math.min(2000 * Math.pow(2, this.reconnectAttempts), 30000);
+          this.reconnectAttempts++;
+          this.logger.log(`🔄 Reconnecting in ${delay / 1000} seconds (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})...`);
+          this.clearReconnectTimer();
+          this.reconnectTimer = setTimeout(() => this.connectToWhatsApp(), delay);
+        } else if (isLoggedOut) {
           this.logger.log('⚠️  Logged out. Clearing authentication data...');
+          this.reconnectAttempts = 0;
           this.clearDbAuth().then(() => {
             this.connectedNumber = null;
             this.lastQR = null;
             this.lastQRDataUri = null;
-            setTimeout(() => {
+            this.clearReconnectTimer();
+            this.reconnectTimer = setTimeout(() => {
               this.logger.log('🔄 Reconnecting to generate new QR code...');
               this.connectToWhatsApp();
             }, 2000);
           });
+        } else {
+          this.logger.error(`❌ Stopped reconnecting after ${this.maxReconnectAttempts} failed attempts (last status: ${statusCode}). Use Reset to try again.`);
         }
       } else if (connection === 'open') {
         this.logger.log('\n✅ Connected to WhatsApp Successfully!\n');
+        this.reconnectAttempts = 0;
+        this.clearReconnectTimer();
         this.connectedNumber = this.sock?.user?.id || null;
         this.lastQR = null;
         this.lastQRDataUri = null;
@@ -323,45 +374,29 @@ export class WhatsappService implements OnModuleDestroy {
 
   async refreshQR() {
     this.logger.log('🔄 Force refreshing WhatsApp QR code...');
-    if (this.sock) {
-      try {
-        this.sock.ev.removeAllListeners('connection.update');
-        this.sock.ev.removeAllListeners('creds.update');
-        this.sock.ev.removeAllListeners('messages.upsert');
-        await this.sock.end(undefined);
-      } catch (e) {
-        this.logger.error('Error ending socket during QR refresh:', e.message);
-      }
-      this.sock = null;
-    }
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
+    await this.cleanupSocket(false);
     this.qrGenerated = false;
     this.lastQR = null;
     this.clearDbAuth().then(() => {
-      setTimeout(() => this.connectToWhatsApp(), 2000);
+      this.reconnectTimer = setTimeout(() => this.connectToWhatsApp(), 2000);
     });
     return { success: true, message: 'WhatsApp QR code refresh initiated.' };
   }
 
   async reset() {
     this.logger.log('🔄 Resetting WhatsApp connection...');
-    if (this.sock) {
-      try {
-        this.sock.ev.removeAllListeners('connection.update');
-        this.sock.ev.removeAllListeners('creds.update');
-        this.sock.ev.removeAllListeners('messages.upsert');
-        await this.sock.end(undefined);
-      } catch (e) {
-        this.logger.error('Error ending socket during reset:', e.message);
-      }
-      this.sock = null;
-    }
-    this.clearDbAuth().then(() => {
-      this.qrGenerated = false;
-      this.lastQR = null;
-      this.lastQRDataUri = null;
-      this.connectedNumber = null;
-      setTimeout(() => this.connectToWhatsApp(), 2000);
-    });
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
+    this.cachedVersion = null;
+    await this.cleanupSocket(true);
+    await this.clearDbAuth();
+    this.qrGenerated = false;
+    this.lastQR = null;
+    this.lastQRDataUri = null;
+    this.connectedNumber = null;
+    this.reconnectTimer = setTimeout(() => this.connectToWhatsApp(), 2000);
     return { success: true, message: 'WhatsApp connection reset. Generating new QR code...' };
   }
 }
