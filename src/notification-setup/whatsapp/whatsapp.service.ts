@@ -164,24 +164,31 @@ export class WhatsappService implements OnModuleDestroy {
     const { state, saveCreds } = await this.useTypeOrmAuthState();
 
     if (!this.cachedVersion) {
+      const envVersion = process.env.WHATSAPP_WA_VERSION;
+      if (envVersion) {
+        const parts = envVersion.split(/[.,]/).map(Number);
+        if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
+          this.cachedVersion = parts as [number, number, number];
+          this.logger.log(`Using WHATSAPP_WA_VERSION from env: ${this.cachedVersion.join('.')}`);
+        }
+      }
+    }
+
+    if (!this.cachedVersion) {
+      const knownWorkingFallback: [number, number, number] = [2, 3000, 1056633114];
       try {
         const waVersion = await this.baileys.fetchLatestWaWebVersion();
-        if (waVersion?.version) {
-          this.cachedVersion = waVersion.version;
+        const v = waVersion?.version;
+        if (v && v.join('.') !== '2.3000.1043857760') {
+          this.cachedVersion = v;
           this.logger.log(`Cached latest WA Web version: ${this.cachedVersion.join('.')}`);
+        } else {
+          this.cachedVersion = knownWorkingFallback;
+          this.logger.warn(`fetchLatestWaWebVersion returned stale/empty (${v?.join('.')}); using fallback: ${this.cachedVersion.join('.')}`);
         }
       } catch (e) {
-        this.logger.warn(`fetchLatestWaWebVersion failed: ${e.message}, trying fetchLatestBaileysVersion...`);
-        try {
-          const latest = await this.baileys.fetchLatestBaileysVersion();
-          if (latest?.version) {
-            this.cachedVersion = latest.version;
-            this.logger.log(`Cached latest Baileys version: ${this.cachedVersion.join('.')}`);
-          }
-        } catch (e2) {
-          this.logger.warn(`Version fetch failed: ${e2.message}`);
-          this.cachedVersion = [2, 3000, 1017539710];
-        }
+        this.logger.warn(`fetchLatestWaWebVersion failed: ${e.message}; using fallback: ${knownWorkingFallback.join('.')}`);
+        this.cachedVersion = knownWorkingFallback;
       }
     }
     
